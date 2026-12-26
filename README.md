@@ -1,106 +1,143 @@
-# SkyTraffic: live flight tracker over Pakistan
+# SkyTraffic — Live Pakistan Airspace Radar & Data Pipeline
 
-A live data pipeline: **collect, stage, queue, transform, store, stream.**
-OpenSky planes, Open-Meteo airport weather and a CSV inbox are collected every 2 minutes, saved raw,
-cleaned by 4 parallel workers, stored in PostgreSQL and pushed to a live map over a WebSocket.
-Prometheus and Grafana show the health of the pipeline.
+An end-to-end real-time flight-tracking and anomaly-detection data pipeline monitoring Pakistan's airspace: **collect, stage, queue, transform, store, stream, and observe.**
 
-Team: Sehrish (2025-AI-373) pipeline side, Zainab (2025-AI-380) serving side. See `docs/VIVA_NOTES.md`.
+Live aircraft positions from **OpenSky**, airport weather from **Open-Meteo**, and simulated flight CSVs are ingested every 2 minutes, staged raw, queued via **RabbitMQ**, processed in parallel by **4 Python workers**, persisted in **PostgreSQL**, and streamed over **Redis Pub/Sub + FastAPI WebSockets** to an interactive **Pakistan Radar Dashboard**. The entire stack is containerized with **Docker Compose** and monitored with **Pushgateway**, **Prometheus**, and **Grafana**.
 
-## Run it
+**Team:** Sehrish (`2025-AI-373`) — Data Pipeline · Zainab (`2025-AI-380`) — Serving, UI & Observability
 
-You need Docker Desktop (Docker Compose v2). Nothing else.
+---
 
-```bash
-cp .env.example .env          # then put your own OpenSky client id/secret in .env
-docker compose up --build     # first start takes a few minutes (it builds the image)
+## Architecture Overview
+
+```
+OpenSky API ──┐
+Open-Meteo ───┼──▶ ingestor ──▶ staging/raw/ ──▶ RabbitMQ (batches.raw)
+CSV Simulator ┘       │                              │
+                      ▼                              ▼ (4 parallel replicas)
+                 Pushgateway                   worker (x4)
+                      │                        ├─ validate, clean, enrich
+                      │                        ├─ detect anomalies
+                      ▼                        ├─ write to PostgreSQL
+                 Prometheus ◀── /metrics ──────┴─ publish to Redis (flights.live)
+                      │                                      │
+                      ▼                                      ▼
+                   Grafana                         FastAPI (/api + /ws)
+                                                             │
+                                                             ▼
+                                                   flight-ui (Nginx :8080)
 ```
 
-No OpenSky account or no internet? Set `MOCK_MODE=true` in `.env`. The ingestor then replays
-`samples/opensky_sample.json`, and the "Replay saved data" button works either way.
+---
 
-| What | Where |
+## Quick Start
+
+You only need **Docker Desktop** (Docker Compose v2).
+
+1. Create a `.env` file in the project root (never commit `.env`):
+   ```env
+   POSTGRES_USER=skytraffic
+   POSTGRES_PASSWORD=skytraffic
+   POSTGRES_DB=skytraffic
+   RABBITMQ_USER=guest
+   RABBITMQ_PASS=guest
+   OPENSKY_CLIENT_ID=your_client_id
+   OPENSKY_CLIENT_SECRET=your_client_secret
+   MOCK_MODE=false
+   ```
+   > **No OpenSky credentials or offline?** Set `MOCK_MODE=true` to replay `samples/opensky_sample.json`. The **Replay saved data** button in the dashboard also works anytime.
+
+2. Build and start all 11 services (**14 containers**):
+   ```bash
+   docker compose up --build
+   ```
+
+3. Open the services:
+
+| Service | URL |
 |---|---|
-| **Live map** | http://localhost:8080 |
-| **Grafana health dashboard** (opens by itself, no login) | http://localhost:3000 |
-| RabbitMQ UI (guest / guest) | http://localhost:15672 |
-| Prometheus | http://localhost:9090 |
-| API docs | http://localhost:8000/docs |
+| **Live Pakistan Radar Dashboard** | http://localhost:8080 |
+| **Grafana Pipeline Dashboard** (auto-provisioned, no login) | http://localhost:3000 |
+| **Prometheus Targets & Metrics** | http://localhost:9090 |
+| **Pushgateway** | http://localhost:9091 |
+| **RabbitMQ Management UI** (`guest` / `guest`) | http://localhost:15672 |
+| **FastAPI Interactive Docs** | http://localhost:8000/docs |
 
-Stop: `Ctrl+C`, then `docker compose down`. Start again from nothing (wipes the database):
-`docker compose down -v`. **Do this whenever `db/init.sql` changes**, because Postgres only runs it on an empty volume.
+4. Stop / Reset:
+   - Stop: `docker compose down`
+   - Full reset (wipes Postgres volume — run after changing `db/init.sql`): `docker compose down -v`
 
-## What runs (11 containers)
+---
 
-| Service | Job |
-|---|---|
-| `ingestor` | every 2 min: OpenSky + Open-Meteo + `inbox/` CSVs. Saves raw files to `staging/raw/<date>/`, one RabbitMQ message per file. Never cleans. |
-| `csv-simulator` | drops a messy CSV into `inbox/` |
-| `rabbitmq` | queue `batches.raw`, dead-letter queue `batches.dead` |
-| `worker` x4 | identical replicas: validate, standardise, convert units, range-check, de-duplicate, enrich, flag anomalies, write to Postgres, publish to Redis |
-| `postgres` | clean data and the batch log |
-| `redis` | pub/sub channel `flights.live` and the last known position per plane |
-| `api` | FastAPI: REST for the map + WebSocket `/ws` that pushes every Redis event to every browser |
-| `flight-ui` | nginx serving the map page, proxying `/api` and `/ws` to the API |
-| `pushgateway` | the ingestor exits too fast to be scraped, so it pushes its numbers here |
-| `prometheus` | scrapes workers (found through Docker DNS), RabbitMQ and the Pushgateway every 15 s |
-| `grafana` | dashboard + 3 alert rules, loaded from files at startup |
+## Services (11 Services · 14 Running Containers)
 
-## Live demo script
+| Service | Replicas | Role |
+|---|---|---|
+| `ingestor` | 1 | Polls OpenSky, Open-Meteo, and `inbox/` every 2 min; stages raw files in `staging/raw/<date>/`; publishes batch jobs to RabbitMQ; pushes `ingestor_runs_total` & batch metrics to Pushgateway. |
+| `csv-simulator` | 1 | Periodically drops simulated flight CSV files into `inbox/`. |
+| `rabbitmq` | 1 | Message broker with durable queue `batches.raw`, dead-letter queue `batches.dead`, and Prometheus plugin enabled. |
+| `worker` | **4** | Parallel consumers: validate, standardize units, range-check, deduplicate, enrich with nearest airport, detect anomalies (`ALTITUDE_DROP`, `STEEP_DESCENT`, `SQUAWK_7500/7600/7700`), upsert to PostgreSQL, publish to Redis, and expose `/metrics` on port `8000`. |
+| `postgres` | 1 | Stores cleaned flight positions, anomalies, airport reference data, weather, and batch audit logs. |
+| `redis` | 1 | Pub/Sub channel `flights.live` for real-time updates + `last:<icao24>` cache for anomaly comparison. |
+| `api` | 1 | FastAPI backend serving REST endpoints (`/api/flights`, `/api/trails`, `/api/anomalies`, `/api/weather`, `/api/airports`, `/api/stats`, demo triggers) and live WebSocket `/ws`. |
+| `flight-ui` | 1 | Nginx serving the custom Pakistan Radar Dashboard and reverse-proxying `/api` and `/ws` to `api`. |
+| `pushgateway` | 1 | Receives batch metrics pushed by the short-lived `ingestor` runs (`monitoring/push_ingest_metrics.py`). |
+| `prometheus` | 1 | Scrapes `prometheus`, `worker` (via Docker DNS), `api`, `rabbitmq`, and `pushgateway` every `5s`. |
+| `grafana` | 1 | Auto-provisioned 15-panel health dashboard (4 rows) + 3 alert rules. |
 
-1. `docker compose up --build`, open the map (`:8080`) and Grafana (`:3000`).
-2. **Live map.** Planes move with every update. Click a plane for its card and altitude chart.
-3. **Anomaly.** Press **Simulate altitude drop**. A CSV with a falling plane goes through inbox, queue, a worker, Postgres and Redis. The alert flashes, the plane turns red, the chart shows the drop. (A second press works too: every press uses a new plane.)
-4. **Pause stream** freezes the browser only; the pipeline keeps storing. Resume reloads the latest data. **Drop connection** closes the WebSocket and the page reconnects by itself.
-5. **Scaling.**
+---
+
+## Dashboard Features (`flight-ui`)
+
+- **Live Pakistan Airspace Map:** Full scrollable SVG map with zoom/pan, altitude color coding (`<12k ft`, `12k–25k ft`, `>25k ft`, on ground, anomaly), and realistic commercial airliner icons rotated to heading.
+- **Projected Heading Path:** Clicking any aircraft draws an animated dotted forward trajectory showing the aligned airport ahead (with distance & ETA) or compass heading.
+- **Left-Docked Telemetry Panel:** Displays callsign, ICAO24, airline, altitude, speed, heading, vertical rate, flight phase, nearest airport weather, and a live **Altitude Profile** chart.
+- **Live Alerts & KPIs:** Top ribbon showing `Planes in the air`, `Planes on ground`, `Alerts detected`, and `Avg altitude`, plus a clickable **Live Alerts** feed and **Airport Weather** strip.
+- **Built-in Demo Controls:** `Simulate altitude drop`, `Replay saved data`, `Pause stream`, `Burst: 30 batches`, and `Drop connection` (auto-reconnect test).
+
+---
+
+## Live Demo & Verification Steps
+
+1. **Live Tracking:** Open http://localhost:8080 and click **Replay saved data** (or wait for the next live poll). Click any plane to inspect its dotted heading line, details card, and altitude chart.
+2. **Anomaly Detection:** Click **Simulate altitude drop** — a falling-plane CSV flows through `inbox/` → RabbitMQ → worker → PostgreSQL → Redis → WebSocket, flashing a critical alert and highlighting the drop on the chart.
+3. **Resilience & Auto-Reconnect:** Click **Pause stream** (freezes UI while pipeline keeps storing) or **Drop connection** (WebSocket reconnects automatically).
+4. **Horizontal Scaling:**
    ```bash
-   docker compose up -d --scale worker=1      # one worker
+   docker compose up -d --scale worker=1   # press "Burst: 30 batches" and watch queue build in Grafana
+   docker compose up -d --scale worker=4   # watch 4 workers drain the backlog rapidly
    ```
-   Press **Burst: 30 batches**, so a backlog builds (watch *Queue depth* and *Batches per worker* in Grafana). Then:
-   ```bash
-   docker compose up -d --scale worker=4      # four workers drain it much faster
-   ```
-6. **Fault tolerance.** Press **Burst: 30 batches** again, and while workers are busy kill one mid-batch:
-   ```bash
-   docker kill $(docker compose ps -q worker | head -n 1)
-   ```
-   Grafana *Workers up* drops and `WorkerDown` fires. (To also see `QueueBacklog`, which needs more than 20 waiting for 2 minutes, run `curl -X POST "localhost:8000/demo/burst?n=200"` with one worker.) RabbitMQ re-delivers the unfinished batch to another worker (manual ack happens only after the database commit), and the restart policy brings the container back. Prove nothing was lost (30 batches queued = 30 batches `done`):
-   ```bash
-   curl -s localhost:8000/batches | python3 -m json.tool      # every batch ends as "done"
-   ```
-   The footer of the map also shows `batches: N done / 0 waiting / 0 failed`.
-7. **Idempotency.** Press **Replay saved data** twice: the row count stays the same (`UNIQUE (icao24, source, observed_at)` + `INSERT ... ON CONFLICT DO UPDATE`).
+5. **Fault Tolerance:** Kill one worker mid-burst — RabbitMQ redelivers unacknowledged batches to the remaining workers (manual ack happens only after DB commit) and Docker restarts the container.
+6. **Idempotency:** Pressing **Replay saved data** twice keeps row counts identical via `UNIQUE (icao24, source, observed_at)` and `INSERT ... ON CONFLICT DO UPDATE`.
 
-## Files
+---
 
+## Project Structure
+
+```text
+├── Dockerfile                       # Shared Python 3.12 image (EXPOSE 8000, HEALTHCHECK, CMD)
+├── docker-compose.yml               # 11 services (14 containers with 4 workers)
+├── requirements.txt                 # Python dependencies
+├── api/main.py                      # FastAPI REST API, WebSocket /ws, Redis subscriber, demo triggers
+├── csv-simulator/simulate.py        # Simulated CSV generator for inbox/
+├── db/init.sql                      # PostgreSQL schema, unique constraints, indexes
+├── flight-ui/                       # Pakistan Radar Dashboard (index.html) + Nginx config
+├── grafana/                         # Auto-provisioned datasource, 15-panel dashboard & alert rules
+├── ingestor/ingest.py               # OpenSky + Open-Meteo + inbox/ collector
+├── monitoring/push_ingest_metrics.py# Pushgateway metrics & persistent ingestor_runs_total counter
+├── prometheus/prometheus.yml        # 5s scrape config for worker, api, rabbitmq, pushgateway
+├── rabbitmq/                        # RabbitMQ config & Prometheus plugin setup
+├── samples/opensky_sample.json      # Recorded OpenSky snapshot for offline/replay demos
+├── worker/                          # Cleaning, enrichment, anomaly detection, DB write, Redis publish
+├── inbox/                           # Runtime CSV inbox (ignored in Git)
+└── staging/                         # Runtime raw JSON staging (ignored in Git)
 ```
-docker-compose.yml        all 11 services
-Dockerfile                one image used by ingestor, worker, csv-simulator and api
-requirements.txt          python packages
-.env.example              copy to .env (never commit .env)
-db/init.sql               tables, UNIQUE keys, indexes
-api/main.py               FastAPI: REST + WebSocket + Redis listener + demo buttons
-flight-ui/index.html      the live map (plain HTML/SVG/JS, no external libraries)
-flight-ui/nginx.conf      static files + proxy to the API
-monitoring/push_ingest_metrics.py   ingestor -> Pushgateway
-prometheus/prometheus.yml           scrape config
-grafana/provisioning/     data source, dashboard loader, 3 alert rules
-grafana/dashboards/pipeline.json    the health dashboard
-rabbitmq/                 enables the Prometheus plugin + per-queue metrics
-ingestor/ worker/ csv-simulator/    pipeline code (Sehrish)
-```
 
-## The contract between the two halves
-
-* Redis channel **`flights.live`**, JSON: `{"positions": [ ...clean rows... ], "anomalies": [ ... ]}` (published by `worker.py` after the database commit).
-* Redis key `last:<icao24>` holds the last position of a plane (used by the anomaly rules).
-* Worker metrics on port 8000: `batches_processed_total`, `batches_failed_total`, `batch_processing_seconds`, `rows_written_total`, `worker_busy`.
-* RabbitMQ message: `{"batch_id", "source", "file_path"}` on queue `batches.raw` (the API's demo buttons use the same format as the ingestor).
+---
 
 ## Troubleshooting
 
-* **Map is empty:** nothing has been processed yet. Press *Replay saved data*, or wait for the first ingestor run (up to 2 minutes).
-* **"Cannot reach the API" banner:** `docker compose ps`; look at `docker compose logs api`.
-* **Grafana queue panels show 0 / no data:** check http://localhost:9090/targets: `rabbitmq` should be UP.
-* **Port already in use:** stop whatever uses 5432, 5672, 6379, 8000, 8080, 3000 or 9090, or change the left side of the `ports:` entries.
-* **Changed `db/init.sql` but nothing changed:** `docker compose down -v` first.
+- **Map shows no flights yet:** Click **Replay saved data** in the bottom bar, or wait up to 2 minutes for the ingestor's next poll.
+- **"Cannot reach the API" banner:** Run `docker compose ps` and check `docker compose logs api`.
+- **Port already in use:** Stop any local process using `5432`, `5672`, `6379`, `8000`, `8080`, `3000`, `9090`, or `9091`.
+- **Prometheus / Grafana shows no data:** Check http://localhost:9090/targets to verify all 5 scrape jobs (`prometheus`, `worker`, `api`, `rabbitmq`, `pushgateway`) are `UP`.
