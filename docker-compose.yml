@@ -1,3 +1,4 @@
+# Docker Compose setup for SkyTraffic, covering infrastructure, data pipeline, API, web map and monitoring services.
 # SkyTraffic: one command starts everything:   docker compose up --build
 # Service name = hostname. Containers reach each other as "postgres", "rabbitmq", "redis", ...
 # (The values in .env use "localhost" for running scripts by hand; the URLs below override them.)
