@@ -1,0 +1,189 @@
+# SkyTraffic: one command starts everything:   docker compose up --build
+# Service name = hostname. Containers reach each other as "postgres", "rabbitmq", "redis", ...
+# (The values in .env use "localhost" for running scripts by hand; the URLs below override them.)
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://sky:sky@postgres:5432/skytraffic
+  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  # ---------------------------------------------------------------- infrastructure
+  rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"          # management UI (guest / guest)
+    volumes:
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro            # turns on the Prometheus plugin
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-skytraffic.conf:ro    # per-queue metrics
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sky
+      POSTGRES_PASSWORD: sky
+      POSTGRES_DB: skytraffic
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql     # runs only when pgdata is empty
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sky -d skytraffic"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------------------------------------------------------------- pipeline
+  worker:
+    build: .
+    command: python worker/worker.py
+    restart: unless-stopped            # a crashed or killed worker comes back by itself
+    deploy:
+      replicas: ${WORKER_REPLICAS:-4}  # 4 identical workers; change with WORKER_REPLICAS or --scale worker=N
+    env_file: .env
+    environment: *app-env
+    volumes:
+      - ./staging:/app/staging
+      - ./inbox:/app/inbox
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # no container_name and no host port: that is what allows several replicas
+
+  ingestor:
+    build: .
+    # run the ingestor, push its numbers to the Pushgateway, wait 2 minutes, repeat
+    command: sh -c "while true; do python ingestor/ingest.py; python monitoring/push_ingest_metrics.py; sleep 120; done"
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      <<: *app-env
+      PUSHGATEWAY: pushgateway:9091
+    volumes:
+      - ./staging:/app/staging
+      - ./inbox:/app/inbox
+      - ./samples:/app/samples
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      pushgateway:
+        condition: service_started
+    healthcheck:
+      disable: true
+
+  csv-simulator:
+    build: .
+    command: python csv-simulator/simulate.py
+    restart: unless-stopped
+    volumes:
+      - ./inbox:/app/inbox
+    environment:
+      TZ: Asia/Karachi
+    healthcheck:
+      disable: true
+
+  # ---------------------------------------------------------------- serving side
+  api:
+    build: .
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+    env_file: .env
+    environment: *app-env
+    ports:
+      - "8000:8000"                    # http://localhost:8000/docs
+    volumes:
+      - ./staging:/app/staging
+      - ./inbox:/app/inbox
+      - ./samples:/app/samples
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  flight-ui:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:80"                      # the live map: http://localhost:8080
+    volumes:
+      - ./flight-ui/index.html:/usr/share/nginx/html/index.html:ro
+      - ./flight-ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------- monitoring
+  pushgateway:
+    image: prom/pushgateway:v1.9.0
+    restart: unless-stopped
+    ports:
+      - "9091:9091"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - worker
+      - pushgateway
+      - rabbitmq
+      - api
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    ports:
+      - "3000:3000"                    # http://localhost:3000 (demo setup: no login needed)
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pipeline.json
+    volumes:
+      # dashboards, data source and alert rules load from files at startup
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:

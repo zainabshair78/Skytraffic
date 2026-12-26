@@ -1,0 +1,148 @@
+apiVersion: 1
+groups:
+- orgId: 1
+  name: pipeline
+  folder: SkyTraffic
+  interval: 20s
+  rules:
+  - uid: worker-down
+    title: WorkerDown
+    condition: C
+    for: 20s
+    noDataState: OK
+    execErrState: OK
+    labels:
+      severity: critical
+    annotations:
+      summary: A worker disappeared in the last 2 minutes (crashed or killed)
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: max_over_time((count(up{job="worker"} == 1) or vector(0))[2m:15s]) - (count(up{job="worker"} == 1) or vector(0))
+        instant: true
+        range: false
+        intervalMs: 1000
+        maxDataPoints: 43200
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        datasource:
+          type: __expr__
+          uid: __expr__
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
+  - uid: queue-backlog
+    title: QueueBacklog
+    condition: C
+    for: 2m
+    noDataState: OK
+    execErrState: OK
+    labels:
+      severity: warning
+    annotations:
+      summary: 'More than 20 batches waiting for over 2 minutes: add workers'
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: sum(rabbitmq_queue_messages_ready{queue="batches.raw"}) or vector(0)
+        instant: true
+        range: false
+        intervalMs: 1000
+        maxDataPoints: 43200
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        datasource:
+          type: __expr__
+          uid: __expr__
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 20
+  - uid: dead-letter-growing
+    title: DeadLetterGrowing
+    condition: C
+    for: 0s
+    noDataState: OK
+    execErrState: OK
+    labels:
+      severity: critical
+    annotations:
+      summary: Batches are failing 3 times and landing in the dead-letter queue
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: sum(delta(rabbitmq_queue_messages{queue="batches.dead"}[10m])) or vector(0)
+        instant: true
+        range: false
+        intervalMs: 1000
+        maxDataPoints: 43200
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        datasource:
+          type: __expr__
+          uid: __expr__
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0

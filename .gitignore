@@ -1,0 +1,8 @@
+.env
+docs/VIVA_NOTES.md
+staging/*
+!staging/.gitkeep
+inbox/*
+!inbox/.gitkeep
+__pycache__/
+*.pyc

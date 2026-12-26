@@ -1,0 +1,8 @@
+requests
+python-dotenv
+pika
+psycopg2-binary
+redis
+prometheus_client
+fastapi
+uvicorn[standard]

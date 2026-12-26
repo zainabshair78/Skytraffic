@@ -1,0 +1,48 @@
+# Prometheus configuration: scrapes all SkyTraffic endpoints every 5 seconds.
+# Open http://localhost:9090 -> Status -> Target health to inspect all endpoints.
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Prometheus itself (http://prometheus:9090/metrics)
+  - job_name: prometheus
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # All worker replicas (http://worker:8000/metrics)
+  # Docker DNS returns one IP per replica, so scaling worker up/down needs no config change.
+  - job_name: worker
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 8000
+        refresh_interval: 5s
+    relabel_configs:
+      # show "worker-<last part of the IP>" instead of the full ip:port
+      - source_labels: [__address__]
+        regex: '.*\.(\d+):8000'
+        replacement: 'worker-$1'
+        target_label: instance
+
+  # FastAPI serving side (http://api:8000/metrics)
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
+  # RabbitMQ built-in Prometheus plugin (http://rabbitmq:15692/metrics)
+  - job_name: rabbitmq
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # Pushgateway for short-lived ingestor runs (http://pushgateway:9091/metrics)
+  - job_name: pushgateway
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
