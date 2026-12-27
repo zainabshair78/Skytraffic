@@ -1,3 +1,6 @@
+# Cleaning: reads a raw file, validates it, standardises values, converts units,
+# removes duplicates and adds extra details.
+
 import csv
 import json
 import math
@@ -26,11 +29,14 @@ def to_float(value):
 
 
 def clean_callsign(text):
+    """Remove extra spaces and use capital letters (empty becomes None)."""
     if text is None:
         return None
     text = text.strip().upper()
     return text or None
 
+
+# Unit conversions: each one keeps None as None, so missing values are not guessed
 
 def ms_to_kmh(v):
     return None if v is None else round(v * 3.6, 1)
@@ -45,25 +51,30 @@ def meters_to_feet(v):
 
 
 def ms_to_fpm(v):
+    """Metres per second to feet per minute."""
     return None if v is None else round(v * 196.85)
 
 
 def unix_to_utc_iso(ts):
+    """Convert a Unix timestamp (seconds) to UTC text."""
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def pkt_to_utc_iso(text):
+    """Convert Pakistan time to UTC by subtracting 5 hours."""
     local = datetime.strptime(text.strip(), "%Y-%m-%dT%H:%M:%S")
     return (local - PKT).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def inside_box(lat, lon):
+    """Check that a position is inside the Pakistan box."""
     return LAT_MIN <= lat <= LAT_MAX and LON_MIN <= lon <= LON_MAX
 
 
 def in_range(row):
     """Step 4: runs AFTER unit conversion."""
     alt, spd, vr = row["altitude_ft"], row["speed_kmh"], row["vertical_rate_fpm"]
+    # Reject impossible altitude, speed or vertical rate
     if alt is not None and not (-300 <= alt <= 60000):
         return False
     if spd is not None and spd > 1300:
@@ -74,6 +85,7 @@ def in_range(row):
 
 
 def flight_phase(row):
+    """Label the flight as ground, climb, descent or cruise."""
     if row["on_ground"]:
         return "ground"
     vr = row["vertical_rate_fpm"]
@@ -87,7 +99,8 @@ def flight_phase(row):
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
-    r = 6371
+    """Distance in km between two points on the Earth (haversine formula)."""
+    r = 6371   # Earth's radius in km
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = p2 - p1
     dl = math.radians(lon2 - lon1)
@@ -96,6 +109,7 @@ def haversine_km(lat1, lon1, lat2, lon2):
 
 
 def remove_duplicates(rows):
+    """Keep one row for each plane, source and time."""
     seen = {}
     for row in rows:
         key = (row["icao24"], row["source"], row["observed_at"])
@@ -113,6 +127,7 @@ def clean_opensky(path):
     states = data.get("states") or []
     rows, rejected = [], 0
 
+    # Each state is a list, so values are read by their position number
     for s in states:
         icao24 = (s[0] or "").strip().lower()
         lon, lat = s[5], s[6]
@@ -142,6 +157,7 @@ def clean_opensky(path):
             "squawk": s[14],
             "quality_flag": None,
         }
+        # Keep the row but flag the missing value
         if row["altitude_ft"] is None:
             row["quality_flag"] = "missing_altitude"
 
@@ -164,6 +180,7 @@ def clean_csv(path):
     rows, rejected, total = [], 0, 0
 
     with open(path, newline="") as f:
+        # DictReader reads each line using the column names in the header
         for r in csv.DictReader(f):
             total += 1
             icao24 = (r.get("icao24") or "").strip().lower()
@@ -172,6 +189,7 @@ def clean_csv(path):
             if not icao24 or lat is None or lon is None or not inside_box(lat, lon):
                 rejected += 1
                 continue
+            # Reject the row if the time is missing or badly written
             try:
                 observed = pkt_to_utc_iso(r["time"])
             except (ValueError, KeyError, TypeError):
@@ -188,6 +206,7 @@ def clean_csv(path):
                 "lon": lon,
                 "altitude_ft": None if alt is None else round(alt),
                 "speed_kmh": knots_to_kmh(to_float(r.get("speed_kt"))),
+                # The CSV file does not provide these values
                 "heading": None,
                 "vertical_rate_fpm": None,
                 "on_ground": None,
@@ -211,11 +230,13 @@ def clean_csv(path):
 
 def clean_weather(path):
     """Open-Meteo file -> one weather row. Wind m/s -> km/h."""
+    # The airport code is part of the file name, e.g. weather_OPLA_1704.json
     airport = os.path.basename(path).split("_")[1]
     with open(path) as f:
         data = json.load(f)
     cur = data.get("current") or {}
     t = cur.get("time")
+    # Without a time the reading is rejected
     if not t:
         return [], 1, 1
     observed = datetime.strptime(t, "%Y-%m-%dT%H:%M").strftime("%Y-%m-%dT%H:%M:%SZ")
