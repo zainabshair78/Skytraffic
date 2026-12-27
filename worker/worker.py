@@ -1,3 +1,6 @@
+# Worker: takes a batch message from RabbitMQ, cleans the raw file, writes the
+# result to PostgreSQL and then sends live updates through Redis.
+
 import json
 import os
 import sys
@@ -9,6 +12,7 @@ import redis
 from dotenv import load_dotenv
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
+# Let Python find the other files in the worker folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from anomalies import mark_anomalies
 from cleaning import clean_csv, clean_opensky, clean_weather
@@ -19,7 +23,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATABASE_URL = os.getenv("DATABASE_URL")
 RABBITMQ_URL = os.getenv("RABBITMQ_URL")
 REDIS_URL = os.getenv("REDIS_URL")
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3   # after this many failures the batch is given up
 
 # ---- metrics (Zainab's Grafana reads these exact names) ----
 batches_processed_total = Counter("batches_processed_total", "Batches finished")
@@ -30,6 +34,7 @@ worker_busy = Gauge("worker_busy", "1 while processing a batch")
 
 r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
+# Insert a position; if it already exists, update it instead (an "upsert")
 POSITION_SQL = """
 INSERT INTO flight_positions
  (icao24, callsign, airline, source, observed_at, lat, lon, altitude_ft,
@@ -51,6 +56,7 @@ ON CONFLICT (icao24, source, observed_at) DO UPDATE SET
   batch_id = EXCLUDED.batch_id
 """
 
+# Record one flagged event
 ANOMALY_SQL = """
 INSERT INTO anomalies
  (icao24, callsign, type, altitude_before_ft, altitude_after_ft, detected_at, batch_id)
@@ -59,6 +65,7 @@ VALUES
   %(altitude_after_ft)s, %(detected_at)s, %(batch_id)s)
 """
 
+# Insert or update one airport weather reading
 WEATHER_SQL = """
 INSERT INTO airport_weather (airport, observed_at, temperature_c, wind_kmh, gust_kmh)
 VALUES (%(airport)s, %(observed_at)s, %(temperature_c)s, %(wind_kmh)s, %(gust_kmh)s)
@@ -69,6 +76,7 @@ ON CONFLICT (airport, observed_at) DO UPDATE SET
 
 
 def load_last_positions(rows):
+    """Get each plane's previous position from Redis, for anomaly checks."""
     last = {}
     for row in rows:
         raw = r.get("last:" + row["icao24"])
@@ -84,6 +92,7 @@ def save_last_positions(rows):
         raw = r.get(key)
         if raw and json.loads(raw)["observed_at"] >= row["observed_at"]:
             continue
+        # ex=3600 means the value expires after one hour
         r.set(key, json.dumps({"observed_at": row["observed_at"],
                                "altitude_ft": row["altitude_ft"]}), ex=3600)
 
@@ -93,6 +102,7 @@ def process(msg, conn):
     batch_id, source = msg["batch_id"], msg["source"]
     path = os.path.join(BASE_DIR, msg["file_path"])
 
+    # Pick the cleaning function that matches the data source
     if source == "opensky":
         rows, read, rejected = clean_opensky(path)
     elif source == "csv":
@@ -102,6 +112,7 @@ def process(msg, conn):
     else:
         raise ValueError("unknown source: " + str(source))
 
+    # Anomaly checks apply only to flight data, not weather
     anomalies = []
     if source != "weather":
         anomalies = mark_anomalies(rows, load_last_positions(rows))
@@ -114,10 +125,12 @@ def process(msg, conn):
             for row in rows:
                 row["batch_id"] = batch_id
                 cur.execute(POSITION_SQL, row)
+            # Remove this batch's old anomalies so a rerun does not duplicate them
             cur.execute("DELETE FROM anomalies WHERE batch_id = %s", (batch_id,))
             for a in anomalies:
                 a["batch_id"] = batch_id
                 cur.execute(ANOMALY_SQL, a)
+        # Mark the batch as done and record the row counts
         cur.execute(
             "UPDATE batches SET status='done', rows_read=%s, rows_written=%s, "
             "rows_rejected=%s, error=NULL, finished_at=now() WHERE batch_id=%s",
@@ -138,6 +151,7 @@ def publish_live(source, rows, anomalies):
 
 
 def on_message(ch, method, props, body):
+    """Runs once for every message received from the queue."""
     msg = json.loads(body)
     batch_id = msg["batch_id"]
     started = time.time()
@@ -164,6 +178,7 @@ def on_message(ch, method, props, body):
         print(f"Batch {batch_id} failed (attempt {attempts}): {e}")
         try:
             conn.rollback()
+            # Status is 'failed' on the last attempt, otherwise back to 'pending'
             final = attempts >= MAX_ATTEMPTS
             with conn, conn.cursor() as cur:
                 cur.execute("UPDATE batches SET status=%s, error=%s WHERE batch_id=%s",
@@ -181,6 +196,7 @@ def on_message(ch, method, props, body):
 
 
 def main():
+    # Serve the metrics that Prometheus collects
     try:
         start_http_server(int(os.getenv("METRICS_PORT", "8000")))
     except OSError:
@@ -188,9 +204,11 @@ def main():
 
     mq = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
     ch = mq.channel()
+    # Set up the dead-letter exchange and queue for batches that keep failing
     ch.exchange_declare(exchange="batches.dead.x", exchange_type="fanout", durable=True)
     ch.queue_declare(queue="batches.dead", durable=True)
     ch.queue_bind(queue="batches.dead", exchange="batches.dead.x")
+    # The main queue that the ingestor publishes to
     ch.queue_declare(queue="batches.raw", durable=True,
                      arguments={"x-dead-letter-exchange": "batches.dead.x"})
     ch.basic_qos(prefetch_count=1)  # one batch at a time per worker
