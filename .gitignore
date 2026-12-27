@@ -4,5 +4,7 @@ staging/*
 !staging/.gitkeep
 inbox/*
 !inbox/.gitkeep
+!inbox/airlines.dat
+!inbox/airports.csv
 __pycache__/
 *.pyc
